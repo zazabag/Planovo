@@ -14,7 +14,7 @@
 <link rel="stylesheet" href="css/site.css">
 <script>document.documentElement.classList.add('js');</script>
 <script>window.PLANOVO_LEAD_ENDPOINT = '/lead';</script>
-<script src="js/site.js" defer></script>
+<script src="js/site.js?v=lead33" defer></script>
 </head>
 <body>
 
@@ -660,7 +660,8 @@
     <div class="panel panel--b" id="zayavka">
       <div class="panel__inner svyaz__b">
         <form class="lead-form" data-lead-form novalidate data-reveal>
-          <label class="field"><span class="field__label">Имя</span><input name="name" type="text" placeholder="Как к вам обращаться" autocomplete="name"></label>
+          <label hidden aria-hidden="true" style="display:none">Не заполняйте<input type="text" name="website" tabindex="-1" autocomplete="off"></label>
+          <label class="field"><span class="field__label">Имя</span><input name="name" type="text" required placeholder="Как к вам обращаться" autocomplete="name"></label>
           <label class="field"><span class="field__label">Учреждение</span><input name="organization" type="text" placeholder="Колледж, школа, вуз" autocomplete="organization"></label>
           <label class="field"><span class="field__label">Телефон или почта</span><input name="contact" type="text" placeholder="Куда ответить" required autocomplete="email"></label>
           <label class="field"><span class="field__label">Комментарий</span><textarea name="message" placeholder="Как сейчас устроено расписание, что мешает" rows="3"></textarea></label>
