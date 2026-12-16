@@ -537,6 +537,33 @@
     var status = form.querySelector('[data-lead-status]');
     var button = form.querySelector('[type="submit"]');
     var f = form.elements;
+    var challenge;
+    var params = new URLSearchParams(location.search);
+    var referrer = '';
+    try { referrer = new URL(doc.referrer).origin; } catch (_) {}
+
+    function prepare() {
+      if (challenge && challenge.expires > Date.now()) return challenge.ready;
+      var endpoint = window.PLANOVO_LEAD_ENDPOINT;
+      if (!endpoint || !window.fetch || !window.AbortController) return Promise.resolve(null);
+      var abort = new AbortController();
+      var timeout = setTimeout(function () { abort.abort(); }, 5000);
+      var ready = fetch(endpoint + '/challenge', {
+        headers: { 'X-Planovo-Form': '1' }, cache: 'no-store', signal: abort.signal
+      }).then(function (res) {
+        if (!res.ok) throw new Error('challenge');
+        return res.json();
+      }).then(function (data) {
+        return new Promise(function (resolve) {
+          setTimeout(function () { resolve(data.token); }, data.wait + 100);
+        });
+      }).catch(function () { return null; })
+        .finally(function () { clearTimeout(timeout); });
+      challenge = { expires: Date.now() + 12 * 60 * 1000, ready: ready };
+      return ready;
+    }
+    form.addEventListener('focusin', prepare);
+
 
     function show(kind, html) {
       status.hidden = false;
@@ -551,7 +578,13 @@
 
     form.addEventListener('submit', function (e) {
       e.preventDefault();
+      if (button.disabled) return;
       var contact = f.namedItem('contact').value.trim();
+      if (!f.namedItem('name').value.trim()) {
+        show('err', 'Укажите, как к вам обращаться.');
+        f.namedItem('name').focus();
+        return;
+      }
       if (!contact) {
         f.namedItem('contact').setAttribute('aria-invalid', 'true');
         show('err', 'Укажите телефон или почту, чтобы мы могли ответить.');
@@ -567,7 +600,13 @@
         organization: f.namedItem('organization').value.trim(),
         contact: contact,
         message: f.namedItem('message').value.trim(),
-        page: location.href
+        page: location.hash,
+        consent: f.namedItem('consent').checked,
+        website: f.namedItem('website').value,
+        referrer: referrer,
+        utm_source: params.get('utm_source'),
+        utm_medium: params.get('utm_medium'),
+        utm_campaign: params.get('utm_campaign')
       };
       var endpoint = window.PLANOVO_LEAD_ENDPOINT;
       if (!endpoint || !window.fetch) { fail(); return; }
@@ -577,18 +616,40 @@
       status.hidden = true;
       var ctrl = 'AbortController' in window ? new AbortController() : null;
       var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 15000) : null;
-      fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(data),
-        signal: ctrl ? ctrl.signal : undefined
-      })
-        .then(function (res) {
-          if (!res.ok) throw new Error('HTTP ' + res.status);
+      function send(retry) {
+        return prepare().then(function (token) {
+          challenge = null;
+          if (!token) throw new Error('challenge');
+          data.ticket = token;
+          return fetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(data),
+            signal: ctrl ? ctrl.signal : undefined
+          });
+        }).then(function (res) {
+          if (res.ok) return;
+          return res.json().then(function (body) {
+            if (retry && body.error === 'ticket') return send(false);
+            throw new Error(body.error);
+          });
+        });
+      }
+      send(true)
+        .then(function () {
           form.reset();
           show('ok', 'Заявка отправлена. Ответим в тот же день.');
         })
-        .catch(fail)
+        .catch(function (err) {
+          if (err.message === 'details') {
+            show('err', 'Укажите учебное заведение или добавьте в комментарий вопрос о расписании.');
+            f.namedItem('organization').focus();
+          } else if (err.message === 'rate') {
+            show('err', 'Слишком много попыток. Повторите через 10 минут.');
+          } else if (err.message === 'pending') {
+            show('err', 'Такая заявка уже отправляется. Подождите немного.');
+          } else { fail(); }
+        })
         .then(function () {
           if (timer) clearTimeout(timer);
           button.disabled = false;

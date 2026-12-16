@@ -16,14 +16,18 @@
                           по умолчанию /state/threads.json
 """
 
+import hmac
 import json
 import os
+import re
+import secrets
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 TOKEN = os.environ.get("PLANOVO_LEAD_BOT_TOKEN", "")
 CHAT_ID = int(os.environ.get("PLANOVO_LEAD_CHAT_ID", "0") or 0)
@@ -96,36 +100,117 @@ def recall(group_message_id):
 
 # --- заявки с сайта ---------------------------------------------------------
 
+# Однопроцессный обработчик. Перезапуск сбрасывает временные отметки.
+_lock = threading.Lock()
+_key = secrets.token_bytes(32)
 _hits = {}
-_hits_lock = threading.Lock()
+_tickets = {}
+_submissions = {}
+ORIGINS = {"https://planovo.pro", "https://www.planovo.pro"}
+WAIT = 1.5
+LIFETIME = 15 * 60
+MAX_KEYS = 4096
+UTM = ("utm_source", "utm_medium", "utm_campaign")
+FOLLOWUP = re.compile(
+    r"(?:могу не ответить если что пишите в|если не отвечу напишите мне в) "
+    r"(?:whatsapp|ватсапп?|вотсапп?)"
+)
 
 
-def allowed(ip):
-    now = time.time()
-    with _hits_lock:
-        recent = [t for t in _hits.get(ip, []) if now - t < RATE_WINDOW]
-        if len(recent) >= RATE_LIMIT:
-            _hits[ip] = recent
+def tag(value):
+    return hmac.digest(_key, value.encode(), "sha256").hex()[:24]
+
+
+def prune(table, now):
+    for key, entry in list(table.items()):
+        if entry[0] <= now:
+            del table[key]
+
+
+def allowed(key, limit):
+    now = time.monotonic()
+    with _lock:
+        expiry, count = _hits.get(key, (0, 0))
+        if now >= expiry:
+            if len(_hits) >= MAX_KEYS:
+                prune(_hits, now)
+                if len(_hits) >= MAX_KEYS:
+                    return False
+            expiry, count = now + RATE_WINDOW, 0
+        if count >= limit:
             return False
-        recent.append(now)
-        _hits[ip] = recent
+        _hits[key] = (expiry, count + 1)
         return True
 
 
+def issue(client):
+    now = time.monotonic()
+    with _lock:
+        prune(_tickets, now)
+        if len(_tickets) >= MAX_KEYS:
+            return None
+        token = secrets.token_urlsafe(24)
+        _tickets[token] = (now + LIFETIME, now + WAIT, client)
+        return token
+
+
+def consume(token, client):
+    if not isinstance(token, str):
+        return False
+    with _lock:
+        ticket = _tickets.pop(token, None)
+    return bool(ticket and ticket[2] == client and ticket[1] <= time.monotonic() < ticket[0])
+
+
+def source_info(raw):
+    # Не сохраняем произвольные URL, запросы, пути перехода и идентификаторы кликов.
+    info = {}
+    try:
+        ref = urlsplit(str(raw.get("referrer", "")))
+        host = ref.hostname or ""
+        if (ref.scheme in ("https", "http") and re.fullmatch(r"[a-z0-9.-]{1,120}", host)
+                and not re.fullmatch(r"[0-9.]+", host)
+                and host not in ("planovo.pro", "www.planovo.pro")):
+            info["referrer"] = host
+    except ValueError:
+        pass
+    for field in UTM:
+        value = raw.get(field)
+        if isinstance(value, str) and re.fullmatch(r"[\w .-]{1,64}", value) and not re.search(r"\d{7}", value):
+            info[field] = value.strip()
+    return info
+
+
 def clean(value, limit):
-    return str(value or "").strip()[:limit]
+    if not isinstance(value, str):
+        return ""
+    return " ".join(value.encode("utf-8", "replace").decode().split())[:limit]
 
 
-def lead_text(form):
-    lines = ["Заявка с сайта planovo.pro", ""]
-    lines.append(f"Имя: {form['name']}")
+def needs_details(form):
+    if form["organization"] or not any(c.isdigit() for c in form["message"]):
+        return False
+    words = " ".join(re.findall(r"[a-zа-яё]+", form["message"].lower()))
+    return bool(FOLLOWUP.fullmatch(words))
+
+
+def lead_text(form, source, request_id):
+    lines = ["Заявка с сайта planovo.pro", "", f"Имя: {form['name']}"]
     if form["organization"]:
         lines.append(f"Учреждение: {form['organization']}")
     lines.append(f"Контакт: {form['contact']}")
     if form["message"]:
+        message_idx = len(lines) + 1
         lines += ["", form["message"]]
-    if form["page"]:
-        lines += ["", f"Страница: {form['page']}"]
+    lines += ["", f"Страница: {form['page']}",
+              "Переход: " + source.get("referrer", "источник не передан")]
+    lines.extend(f"{k}: {source[k]}" for k in UTM if source.get(k))
+    lines.append("Заявка № " + request_id)
+    # Сохраняем номер и атрибуцию даже для длинных комментариев.
+    text = "\n".join(lines)
+    excess = len(text.encode("utf-16-le")) // 2 - 4096
+    if excess > 0 and form["message"]:
+        lines[message_idx] = form["message"][:max(0, len(form["message"]) - excess - 1)] + "…"
     return "\n".join(lines)
 
 
@@ -144,39 +229,101 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def client_tag(self):
+        # Caddy — единственный доверенный прокси, последний адрес задаёт он.
+        peer = self.client_address[0]
+        if peer in ("127.0.0.1", "::1"):
+            peer = self.headers.get("X-Forwarded-For", peer).rsplit(",", 1)[-1].strip()
+        return tag("ip:" + peer)
+
     def do_GET(self):
         if self.path == "/lead/health":
             return self.reply(200, {"ok": True})
-        self.reply(404, {"ok": False})
+        if self.path != "/lead/challenge":
+            return self.reply(404, {"ok": False})
+        client = self.client_tag()
+        if (self.headers.get("X-Planovo-Form") != "1" or
+                self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"):
+            return self.reply(403, {"ok": False})
+        ticket = issue(client) if allowed("get:" + client, 40) else None
+        if not ticket:
+            return self.reply(429, {"ok": False})
+        self.reply(200, {"token": ticket, "wait": int(WAIT * 1000)})
 
     def do_POST(self):
         if self.path.rstrip("/") != "/lead":
             return self.reply(404, {"ok": False})
-        length = int(self.headers.get("Content-Length") or 0)
-        if length <= 0 or length > 20000:
-            return self.reply(400, {"ok": False, "error": "size"})
+        client = self.client_tag()
+        if not allowed("attempt:" + client, 60):
+            return self.reply(429, {"ok": False, "error": "rate"})
+        request_id = secrets.token_hex(6)
+        source = {}
+
+        def finish(code, result):
+            event = dict(event="lead", utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                         id=request_id, network=client, result=result,
+                         browser=tag("ua:" + self.headers.get("User-Agent", "")), **source)
+            print(json.dumps(event, ensure_ascii=False), flush=True)
+            return self.reply(code, {"ok": code == 200, "id": request_id,
+                                     **({"error": result} if code != 200 else {})})
+
+        origin = self.headers.get("Origin")
+        if origin not in ORIGINS or self.headers.get_content_type() != "application/json":
+            return finish(403, "origin")
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if not 0 < length <= 20000:
+            return finish(400, "size")
         try:
             raw = json.loads(self.rfile.read(length).decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
-            return self.reply(400, {"ok": False, "error": "json"})
+        except (ValueError, RecursionError):
+            return finish(400, "json")
         if not isinstance(raw, dict):
-            return self.reply(400, {"ok": False, "error": "json"})
-        # Поле-ловушка: человек его не видит и не заполняет.
+            return finish(400, "json")
         if raw.get("website"):
-            return self.reply(200, {"ok": True})
+            return finish(200, "trap")
+        source.update(source_info(raw))
+        if not consume(raw.get("ticket"), client):
+            return finish(403, "ticket")
         form = {key: clean(raw.get(key), limit) for key, limit in MAX_FIELD.items()}
-        if not form["name"] or not form["contact"]:
-            return self.reply(400, {"ok": False, "error": "required"})
-        ip = self.headers.get("X-Forwarded-For", self.client_address[0]).split(",")[0].strip()
-        if not allowed(ip):
-            return self.reply(429, {"ok": False, "error": "rate"})
+        anchor = form["page"]
+        form["page"] = origin + "/" + (anchor if re.fullmatch(r"#[a-z-]{1,40}", anchor) else "")
+        source["page"] = form["page"]
+        if not form["name"] or not form["contact"] or raw.get("consent") is not True:
+            return finish(400, "required")
+        if needs_details(form):
+            return finish(422, "details")
+        if not allowed("post:" + client, RATE_LIMIT):
+            return finish(429, "rate")
+        contact = form["contact"].casefold()
+        if "@" not in contact:
+            contact = re.sub(r"\D", "", contact) or contact
+        key = tag(json.dumps([contact, form["name"].casefold(), form["organization"].casefold(),
+                              form["message"].casefold()]))
+        now = time.monotonic()
+        with _lock:
+            prune(_submissions, now)
+            if key in _submissions:
+                result = "duplicate" if _submissions[key][1] else "pending"
+            elif len(_submissions) >= MAX_KEYS:
+                result = "busy"
+            else:
+                result = None
+                _submissions[key] = (now + RATE_WINDOW, False)
+        if result:
+            return finish(200 if result == "duplicate" else 409, result)
         try:
-            tg("sendMessage", {"chat_id": CHAT_ID, "text": lead_text(form), "disable_web_page_preview": True})
-        except Exception as exc:  # noqa: BLE001 — любой сбой Telegram должен вернуть посетителю ошибку
-            log("lead send failed:", exc)
-            return self.reply(502, {"ok": False, "error": "send"})
-        log("lead sent")
-        self.reply(200, {"ok": True})
+            tg("sendMessage", {"chat_id": CHAT_ID, "text": lead_text(form, source, request_id),
+                               "disable_web_page_preview": True}, timeout=9)
+        except Exception:
+            with _lock:
+                _submissions.pop(key, None)
+            return finish(502, "send")
+        with _lock:
+            _submissions[key] = (time.monotonic() + RATE_WINDOW, True)
+        return finish(200, "sent")
 
 
 # --- переписка через бота ---------------------------------------------------
