@@ -5,17 +5,21 @@ import http from "http";
 import https from "https";
 
 const checks = [
+  ...["planovo.pro", "www.planovo.pro"].flatMap(host => [
+    { url: `https://${host}/lead`, method: "POST", expect: [410] },
+    { url: `https://${host}/lead/challenge`, expect: [410] },
+  ]),
   {
     url: "https://planovo.pro/",
     expect: [200],
-    includes: ["Расписание без ручной рутины", "Система расписания для колледжей, школ и вузов"],
-    excludes: ["404: This page could not be found."],
+    includes: ["Расписание без ручной рутины", "Система расписания для колледжей, школ и вузов", "https://t.me/planovosells_bot?start=site", "mailto:an.shpar@mail.ru"],
+    excludes: ["404: This page could not be found.", "<form", "PLANOVO_LEAD_ENDPOINT", "Оставить заявку"],
   },
   {
     url: "https://www.planovo.pro/",
     expect: [200],
-    includes: ["Расписание без ручной рутины", "Система расписания для колледжей, школ и вузов"],
-    excludes: ["404: This page could not be found."],
+    includes: ["Расписание без ручной рутины", "Система расписания для колледжей, школ и вузов", "https://t.me/planovosells_bot?start=site", "mailto:an.shpar@mail.ru"],
+    excludes: ["404: This page could not be found.", "<form", "PLANOVO_LEAD_ENDPOINT", "Оставить заявку"],
   },
   {
     url: "https://planovo.pro/kems/student/",
@@ -51,14 +55,14 @@ const checks = [
   { url: "http://planovo.pro/", expect: [301, 308], locationPrefix: "https://planovo.pro/" },
 ];
 
-function requestUrl(target) {
+function requestUrl(target, method = "GET") {
   const url = new URL(target);
   const client = url.protocol === "https:" ? https : http;
   return new Promise((resolve, reject) => {
     const req = client.request(
       url,
       {
-        method: "GET",
+        method,
         timeout: 10000,
         headers: { "User-Agent": "PlanovoSmoke/1.0" },
       },
@@ -123,7 +127,7 @@ async function main() {
   const failures = [];
   for (const check of checks) {
     try {
-      const result = await requestUrl(check.url);
+      const result = await requestUrl(check.url, check.method);
       const okStatus = check.expect.includes(result.statusCode);
       const location = result.headers.location || "";
       const okLocation = !check.locationPrefix || location.startsWith(check.locationPrefix);
