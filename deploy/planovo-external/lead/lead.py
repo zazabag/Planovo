@@ -1,12 +1,4 @@
-"""Приём заявок с сайта planovo.pro и переписка с клиентами через Telegram-бота.
-
-Две части в одном процессе, только стандартная библиотека Python:
-
-1. HTTP: POST /lead принимает заявку с формы сайта (JSON) и отправляет её в рабочую
-   группу Telegram. Слушает только 127.0.0.1 — снаружи доступ идёт через Caddy.
-2. Бот: забирает сообщения через getUpdates. Сообщение человека боту в личку
-   пересылается в рабочую группу; ответ в группе (reply на это сообщение) бот
-   отправляет человеку обратно. Сообщения из любых других групп игнорируются.
+"""Переписка через Telegram-бота. HTTP используется для проверки доступности.
 
 Настройки — переменные окружения:
   PLANOVO_LEAD_BOT_TOKEN  токен бота
@@ -30,10 +22,6 @@ CHAT_ID = int(os.environ.get("PLANOVO_LEAD_CHAT_ID", "0") or 0)
 PORT = int(os.environ.get("PLANOVO_LEAD_PORT", "18090"))
 STATE_FILE = os.environ.get("PLANOVO_LEAD_STATE", "/state/threads.json")
 API = f"https://api.telegram.org/bot{TOKEN}/"
-
-MAX_FIELD = {"name": 120, "organization": 200, "contact": 200, "message": 3000, "page": 300}
-RATE_WINDOW = 600  # секунд
-RATE_LIMIT = 5  # заявок с одного адреса за окно
 
 GREETING = (
     "Здравствуйте! Это Планово — система расписания для учебных заведений.\n\n"
@@ -94,41 +82,6 @@ def recall(group_message_id):
         return THREADS.get(str(group_message_id))
 
 
-# --- заявки с сайта ---------------------------------------------------------
-
-_hits = {}
-_hits_lock = threading.Lock()
-
-
-def allowed(ip):
-    now = time.time()
-    with _hits_lock:
-        recent = [t for t in _hits.get(ip, []) if now - t < RATE_WINDOW]
-        if len(recent) >= RATE_LIMIT:
-            _hits[ip] = recent
-            return False
-        recent.append(now)
-        _hits[ip] = recent
-        return True
-
-
-def clean(value, limit):
-    return str(value or "").strip()[:limit]
-
-
-def lead_text(form):
-    lines = ["Заявка с сайта planovo.pro", ""]
-    lines.append(f"Имя: {form['name']}")
-    if form["organization"]:
-        lines.append(f"Учреждение: {form['organization']}")
-    lines.append(f"Контакт: {form['contact']}")
-    if form["message"]:
-        lines += ["", form["message"]]
-    if form["page"]:
-        lines += ["", f"Страница: {form['page']}"]
-    return "\n".join(lines)
-
-
 class Handler(BaseHTTPRequestHandler):
     server_version = "planovo-lead"
 
@@ -150,33 +103,9 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {"ok": False})
 
     def do_POST(self):
-        if self.path.rstrip("/") != "/lead":
-            return self.reply(404, {"ok": False})
-        length = int(self.headers.get("Content-Length") or 0)
-        if length <= 0 or length > 20000:
-            return self.reply(400, {"ok": False, "error": "size"})
-        try:
-            raw = json.loads(self.rfile.read(length).decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
-            return self.reply(400, {"ok": False, "error": "json"})
-        if not isinstance(raw, dict):
-            return self.reply(400, {"ok": False, "error": "json"})
-        # Поле-ловушка: человек его не видит и не заполняет.
-        if raw.get("website"):
-            return self.reply(200, {"ok": True})
-        form = {key: clean(raw.get(key), limit) for key, limit in MAX_FIELD.items()}
-        if not form["name"] or not form["contact"]:
-            return self.reply(400, {"ok": False, "error": "required"})
-        ip = self.headers.get("X-Forwarded-For", self.client_address[0]).split(",")[0].strip()
-        if not allowed(ip):
-            return self.reply(429, {"ok": False, "error": "rate"})
-        try:
-            tg("sendMessage", {"chat_id": CHAT_ID, "text": lead_text(form), "disable_web_page_preview": True})
-        except Exception as exc:  # noqa: BLE001 — любой сбой Telegram должен вернуть посетителю ошибку
-            log("lead send failed:", exc)
-            return self.reply(502, {"ok": False, "error": "send"})
-        log("lead sent")
-        self.reply(200, {"ok": True})
+        # Старые страницы больше не могут отправить заявку.
+        self.close_connection = True
+        self.reply(410, {"ok": False})
 
 
 # --- переписка через бота ---------------------------------------------------

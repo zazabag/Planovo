@@ -19,9 +19,17 @@ planovo.pro, www.planovo.pro {
 	encode zstd gzip
 
 	route {
+		@botHealth {
+			method GET
+			path /lead/health
+		}
+		handle @botHealth {
+			reverse_proxy 127.0.0.1:18090
+		}
+
 		@lead path /lead /lead/*
 		handle @lead {
-			reverse_proxy 127.0.0.1:18090
+			respond 410
 		}
 
 		@api path /api /api/*

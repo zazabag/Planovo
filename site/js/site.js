@@ -4,7 +4,6 @@
 
   var doc = document;
   var root = doc.documentElement;
-  var TELEGRAM_URL = 'https://t.me/planovosells_bot?start=site';
   var reduceMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
   var mqPhone = window.matchMedia ? window.matchMedia('(max-width: 860px)') : { matches: false };
   var hasIO = 'IntersectionObserver' in window;
@@ -478,7 +477,7 @@
     if (!fab) return;
     var CONTENT = 'p, h1, h2, h3, li, summary, label, input, textarea, button, a:not([data-tg-fab]), ' +
       '.card, .feat, .mock, .iphone, .ios-notif, .conclusion, .tray, .demo-msg, .counter, .step, ' +
-      '.rows__item, .contact, .lead-form, .site-footer, .pill, .theme-switch, .carousel__dots, ' +
+      '.rows__item, .contact, .svyaz__cta, .site-footer, .pill, .theme-switch, .carousel__dots, ' +
       '.split__text, .intro__text, .sec-head, .badge, .eyebrow';
     var inContact = false;
     var covering = false;
@@ -530,80 +529,6 @@
     }
   }
 
-  /* ---------- 21. Форма заявки ---------- */
-  function initForm() {
-    var form = doc.querySelector('[data-lead-form]');
-    if (!form) return;
-    var status = form.querySelector('[data-lead-status]');
-    var button = form.querySelector('[type="submit"]');
-    var f = form.elements;
-
-    function show(kind, html) {
-      status.hidden = false;
-      status.className = 'lead-form__status is-' + kind;
-      status.innerHTML = html;
-    }
-    function fail() {
-      show('err', 'Не удалось отправить, <a href="' + TELEGRAM_URL + '" target="_blank" rel="noopener">напишите в Telegram</a>.');
-    }
-
-    f.namedItem('contact').addEventListener('input', function () { this.removeAttribute('aria-invalid'); });
-
-    form.addEventListener('submit', function (e) {
-      e.preventDefault();
-      var contact = f.namedItem('contact').value.trim();
-      if (!contact) {
-        f.namedItem('contact').setAttribute('aria-invalid', 'true');
-        show('err', 'Укажите телефон или почту, чтобы мы могли ответить.');
-        f.namedItem('contact').focus();
-        return;
-      }
-      if (!f.namedItem('consent').checked) {
-        show('err', 'Отметьте согласие на обработку персональных данных.');
-        return;
-      }
-      var data = {
-        name: f.namedItem('name').value.trim(),
-        organization: f.namedItem('organization').value.trim(),
-        contact: contact,
-        message: f.namedItem('message').value.trim(),
-        page: location.href
-      };
-      var endpoint = window.PLANOVO_LEAD_ENDPOINT;
-      if (!endpoint || !window.fetch) { fail(); return; }
-
-      button.disabled = true;
-      button.textContent = 'Отправляем…';
-      status.hidden = true;
-      var ctrl = 'AbortController' in window ? new AbortController() : null;
-      var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 15000) : null;
-      fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(data),
-        signal: ctrl ? ctrl.signal : undefined
-      })
-        .then(function (res) {
-          if (!res.ok) throw new Error('HTTP ' + res.status);
-          form.reset();
-          show('ok', 'Заявка отправлена. Ответим в тот же день.');
-        })
-        .catch(fail)
-        .then(function () {
-          if (timer) clearTimeout(timer);
-          button.disabled = false;
-          button.textContent = 'Отправить';
-        });
-    });
-  }
-
-  /* ---------- Пока человек печатает, прилипание экранов выключено ---------- */
-  function initTypingGuard() {
-    function isField(t) { return t && t.matches && t.matches('input:not([type="checkbox"]):not([type="color"]), textarea'); }
-    doc.addEventListener('focusin', function (e) { if (isField(e.target)) root.classList.add('no-snap'); });
-    doc.addEventListener('focusout', function (e) { if (isField(e.target)) root.classList.remove('no-snap'); });
-  }
-
   function init() {
     initReveal();
     initFit();
@@ -613,8 +538,6 @@
     initCounters();
     initFaq();
     initFab();
-    initForm();
-    initTypingGuard();
   }
 
   if (doc.readyState === 'loading') doc.addEventListener('DOMContentLoaded', init);
